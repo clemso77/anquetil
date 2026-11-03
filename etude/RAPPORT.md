@@ -99,8 +99,8 @@ réseau, réveils).
 
 | Élément | Détail |
 |---|---|
-| Carte | Raspberry Pi 5 Model B, 4 cœurs, 8 Go de RAM, Ubuntu (noyau 6.17) |
-| Processeur | overclocké à 2,9 GHz, gouverneur `ondemand` (1,5 à 2,9 GHz) |
+| Carte | Raspberry Pi 5 Model B, 4 cœurs, 8 Go de RAM, Ubuntu (noyau 7.0) |
+| Processeur | fréquence d'origine, gouverneur `ondemand` (1,5 à 2,4 GHz) |
 | Réseau | Wi-Fi, mode économie d'énergie activé |
 | Écran | ST7789 240×280 en SPI à 40 MHz, rétroéclairage à 80 % |
 | Autres charges | interface graphique, Docker, un processus Java |
@@ -169,6 +169,11 @@ mesure préliminaire faite avec une session interactive ouverte surestimait la
 puissance de 0,35 W et a été écartée. Les moyennes sont données avec leur intervalle
 de confiance à 95 %. Le banc réseau envoie 30 requêtes par stratégie.
 
+Les résultats présentés proviennent de la série du 03/11/2026, processeur à sa
+fréquence d'origine. Une première série, réalisée le 29/10/2026 avec le processeur
+overclocké à 2,9 GHz, sert de point de comparaison pour juger de la reproductibilité
+(§ 4.1).
+
 ---
 
 ## 4. Résultats
@@ -176,61 +181,71 @@ de confiance à 95 %. Le banc réseau envoie 30 requêtes par stratégie.
 ### 4.1 Consommation globale de l'afficheur
 
 Le tableau suivant compare le Raspberry Pi sans application aux deux versions de
-l'afficheur (mesures du 29/10/2026).
+l'afficheur (mesures du 03/11/2026).
 
 | Scénario | Puissance moyenne (W) | dont cœur CPU (W) | CPU de l'application (% d'un cœur) | Réveils de l'application (/s) |
 |---|---|---|---|---|
-| Raspberry Pi sans application | **2,36** ± 0,03 | 0,81 | — | — |
-| Version Go | **2,86** ± 0,08 | 1,13 | 10,1 | ~4 300 |
-| Version Python | **3,62** ± 0,21 | 1,93 | 40,0 | ~2 900 |
+| Raspberry Pi sans application | **2,24** ± 0,04 | 0,71 | — | — |
+| Version Go | **2,66** ± 0,06 | 0,93 | 9,5 | ~4 000 |
+| Version Python | **3,28** ± 0,15 | 1,57 | 43,0 | ~2 500 |
 
 Le surcoût de l'application est la différence avec le Raspberry Pi sans application :
 
 | Version | Surcoût (W) | Par jour | Par an |
 |---|---|---|---|
-| Python | 1,26 | 30 Wh | 11,1 kWh |
-| Go | **0,50** | 12 Wh | 4,4 kWh |
+| Python | 1,04 | 25 Wh | 9,1 kWh |
+| Go | **0,42** | 10 Wh | 3,7 kWh |
 
-La réécriture en Go réduit le surcoût de l'application de 60 %. Le CPU mesuré pour la
-version Python (40 % d'un cœur) concorde avec son historique en service (38,4 % en
-moyenne sur 38 jours), ce qui confirme que le scénario est représentatif.
+La réécriture en Go réduit le surcoût de l'application de 59 % (−0,62 W). Le CPU
+mesuré pour la version Python (43 % d'un cœur) est proche de son historique en service
+(38,4 % en moyenne sur 38 jours), ce qui confirme que le scénario est représentatif.
+
+**Reproductibilité.** La série du 29/10/2026, processeur overclocké à 2,9 GHz, donnait
+2,36 W sans application, 2,86 W avec Go et 3,62 W avec Python, soit des surcoûts de
+0,50 W et 1,26 W. Les valeurs absolues baissent de 0,1 à 0,35 W sans overclocking
+(le noyau a aussi été mis à jour entre les deux séries),
+mais la hiérarchie et le gain relatif de la version Go (60 % puis 59 %) sont
+identiques d'une série à l'autre.
 
 Ce gain ne vient pas du réseau mais de l'affichage. Une image coûte 29 ms de calcul en
 Python, dont 22 ms pour convertir les pixels au format de l'écran, contre 4 à 5 ms en
 Go. À 12 images par seconde, c'est ce travail continu qui occupe le processeur. On
-note enfin que le Raspberry Pi sans application consomme déjà 2,36 W, soit 82 % de la
+note enfin que le Raspberry Pi sans application consomme déjà 2,24 W, soit 84 % de la
 consommation totale avec la version Go.
 
 ### 4.2 Coût d'une requête selon la stratégie d'accès
 
 Le banc d'essai a mesuré six manières d'interroger l'API, avec de vraies réponses
-(30/10/2026) :
+(03/11/2026) :
 
 | Stratégie | CPU par requête | Octets reçus | Octets envoyés | Total échangé |
 |---|---|---|---|---|
-| Nouvelle connexion + gzip (*version Python*) | 9,0 ms | 7 717 | 1 844 | 9 561 o |
-| Nouvelle connexion, sans gzip | 9,2 ms | 9 433 | 1 820 | 11 253 o |
-| Nouvelle connexion + reprise de session TLS | 3,4 ms | 5 684 | 2 084 | 7 768 o |
-| Connexion réutilisée + gzip, HTTP/1.1 | 0,8 ms | 3 926 | 297 | 4 223 o |
-| Connexion réutilisée, sans gzip, HTTP/1.1 | 0,7 ms | 5 631 | 274 | 5 905 o |
-| Connexion réutilisée + gzip, HTTP/2 (*version Go*) | 0,9 ms | 2 165 | 103 | **2 268 o** |
+| Nouvelle connexion + gzip (*version Python*) | 9,1 ms | 7 719 | 1 874 | 9 593 o |
+| Nouvelle connexion, sans gzip | 9,0 ms | 9 434 | 1 851 | 11 285 o |
+| Nouvelle connexion + reprise de session TLS | 3,1 ms | 5 687 | 2 115 | 7 802 o |
+| Connexion réutilisée + gzip, HTTP/1.1 | 0,7 ms | 3 925 | 298 | 4 223 o |
+| Connexion réutilisée, sans gzip, HTTP/1.1 | 0,7 ms | 5 631 | 275 | 5 906 o |
+| Connexion réutilisée + gzip, HTTP/2 (*version Go*) | 0,7 ms | 2 166 | 104 | **2 270 o** |
 
 L'établissement de la connexion domine le coût d'une requête isolée : la négociation
 TLS représente environ 90 % du temps CPU et plus de la moitié des octets échangés.
 Trois mécanismes permettent de l'éviter ou de l'alléger :
 
-- **réutiliser la connexion** divise le CPU par plus de 10 ;
+- **réutiliser la connexion** divise le CPU par plus de 10 (9,1 → 0,7 ms) ;
 - à défaut, **reprendre la session TLS** évite l'échange de clés et l'envoi des
-  certificats, soit 62 % de CPU en moins même quand la connexion a été fermée ;
+  certificats, soit 66 % de CPU en moins même quand la connexion a été fermée ;
 - **HTTP/2** compresse les en-têtes de réponse (~2,8 ko), qui sont le poste le plus
   lourd : 45 % d'octets reçus en moins par rapport à HTTP/1.1.
 
-La compression gzip économise environ 1,7 ko par réponse pour environ 0,1 ms de calcul
-en plus. Les durées de requête (58 à 133 ms) dépendent surtout de l'état du réseau et
-ne permettent pas de départager les stratégies.
+La compression gzip économise environ 1,7 ko par réponse pour un surcoût de calcul
+inférieur à la résolution de la mesure (0,1 ms au plus). Les durées de requête (48 à
+92 ms) dépendent surtout de l'état du réseau et ne permettent pas de départager les
+stratégies.
 
-Au total, la stratégie de la version Go divise par 10 le CPU et par 4 les octets
-échangés à chaque requête, par rapport à celle de la version Python.
+Au total, la stratégie de la version Go divise par 13 le CPU et par 4 les octets
+échangés à chaque requête, par rapport à celle de la version Python. Ces valeurs sont
+très proches de celles du banc du 30/10/2026 (écarts ≤ 0,3 ms et ≤ 35 o par requête),
+ce qui confirme leur stabilité.
 
 Restait à vérifier que la connexion est bien conservée en conditions réelles. Le banc
 montre que le serveur garde ouverte une connexion inactive pendant au moins
@@ -244,20 +259,20 @@ corrigé dans `api.go`.
 ### 4.3 Évaluation des stratégies
 
 **Fréquence de polling (R1).** Pour traduire le temps CPU en énergie, on utilise le
-rapport mesuré sur la version Go : 0,50 W pour 10 % d'un cœur, soit 5 mJ par
-milliseconde de CPU. C'est une borne haute, car ce rapport inclut le travail de
+rapport mesuré sur la version Go : 0,42 W pour 9,5 % d'un cœur, soit environ 4,5 mJ
+par milliseconde de CPU. C'est une borne haute, car ce rapport inclut le travail de
 l'affichage.
 
 | Intervalle | Requêtes par jour | Connexion neuve à chaque requête | Connexion conservée (HTTP/2) |
 |---|---|---|---|
-| 30 s | 2 880 | 130 J · 27,5 Mo | 13 J · 6,5 Mo |
-| **80 s (actuel)** | **1 080** | 49 J · 10,3 Mo | **5 J · 2,4 Mo** |
-| 2 min | 720 | 32 J · 6,9 Mo | 3 J · 1,6 Mo |
-| 5 min | 288 | 13 J · 2,8 Mo | 1 J · 0,7 Mo |
+| 30 s | 2 880 | 117 J · 27,6 Mo | 9 J · 6,5 Mo |
+| **80 s (actuel)** | **1 080** | 44 J · 10,4 Mo | **3,4 J · 2,5 Mo** |
+| 2 min | 720 | 29 J · 6,9 Mo | 2,3 J · 1,6 Mo |
+| 5 min | 288 | 12 J · 2,8 Mo | 0,9 J · 0,7 Mo |
 
-Le surcoût quotidien de la version Go est de 43 000 J (12 Wh). Même avec une connexion
-neuve toutes les 30 secondes, les requêtes n'en représentent que 0,3 % ; au rythme
-actuel avec une connexion conservée, 0,01 %. La fréquence de polling influe donc sur
+Le surcoût quotidien de la version Go est d'environ 36 600 J (10 Wh). Même avec une
+connexion neuve toutes les 30 secondes, les requêtes n'en représentent que 0,3 % ; au
+rythme actuel avec une connexion conservée, 0,01 %. La fréquence de polling influe donc sur
 le volume de données et la charge du serveur, mais pas sur la consommation de
 l'afficheur.
 
@@ -284,10 +299,14 @@ seule ligne dessert l'arrêt : la réponse filtrée a exactement la même taille
 (2 392 o). Le filtrage ne serait utile qu'à un arrêt desservi par plusieurs lignes.
 
 **Regroupement des requêtes (R7).** L'échantillonnage à une seconde ne permet pas
-d'isoler le réveil de la radio provoqué par une requête. On peut toutefois comparer
-les volumes : l'application génère environ 16 o/s en moyenne (1 253 o toutes les
-80 s), contre 56 à 218 o/s de trafic de fond selon les séries. Regrouper ses requêtes
-ne modifierait pas sensiblement l'activité de la radio.
+d'isoler le réveil de la radio provoqué par une requête. On peut toutefois compter les
+secondes pendant lesquelles du trafic Wi-Fi est observé : 13 sur 120 sans application,
+16 sur 120 avec la version Go, qui envoie 1,5 requête en moyenne sur cette durée. En
+volume, l'application génère environ 16 o/s (1 253 o toutes les 80 s), ce que
+retrouve l'écart entre les deux séries (46 contre 32 o/s). Les requêtes ajoutent
+donc environ une période d'activité radio toutes les 80 s à un trafic de fond qui en
+compte déjà une toutes les 9 s environ. Les regrouper ne modifierait pas sensiblement
+l'activité de la radio.
 
 ---
 
@@ -295,8 +314,8 @@ ne modifierait pas sensiblement l'activité de la radio.
 
 | Stratégie | Effet mesuré | Effet sur la consommation de l'afficheur | Statut |
 |---|---|---|---|
-| Réécriture Python → Go (affichage) | CPU de l'application : 40 % → 10 % d'un cœur | **−0,76 W** | réalisé |
-| R2 – Connexion conservée, reprise TLS, HTTP/2 | CPU par requête ÷ 10, octets ÷ 4 | ≤ 0,1 % du surcoût | réalisé (Go) |
+| Réécriture Python → Go (affichage) | CPU de l'application : 43 % → 9,5 % d'un cœur | **−0,62 W** | réalisé |
+| R2 – Connexion conservée, reprise TLS, HTTP/2 | CPU par requête ÷ 13, octets ÷ 4 | ~0,1 % du surcoût | réalisé (Go) |
 | R3 – Compression gzip | −1,7 ko par réponse | négligeable | réalisé (Go) |
 | R1 – Polling de 80 s à 5 min | requêtes ÷ 3,75 | ≤ 0,01 % du surcoût | non retenu |
 | R4 – Cache local, polling adaptatif | — | borné par R1 | non implémenté |
@@ -308,7 +327,7 @@ Deux ordres de grandeur séparent les leviers. Les optimisations réseau réduis
 fortement le coût **unitaire** d'une requête, mais une requête toutes les 80 secondes
 représente si peu de travail que leur effet disparaît dans la consommation globale.
 Celle-ci est dominée par ce qui tourne **en continu**, ici l'animation de l'écran. La
-réécriture de l'affichage ramène la consommation totale de 3,62 W à 2,86 W (−21 %).
+réécriture de l'affichage ramène la consommation totale de 3,28 W à 2,66 W (−19 %).
 
 Cette hiérarchie dépend du type d'appareil. Pour un appareil sans affichage permanent,
 comme un capteur sur batterie qui ne se réveille que pour interroger l'API, le coût de
@@ -368,14 +387,14 @@ appareil sans écran, pour lequel le réseau pèserait davantage.
 
 L'étude montre que la stratégie d'accès à une API a un effet important à l'échelle de
 la requête. Conserver la connexion, utiliser HTTP/2 et compresser les réponses divise
-par 10 le temps de calcul et par 4 le volume échangé, par rapport à une connexion
+par plus de 10 le temps de calcul et par 4 le volume échangé, par rapport à une connexion
 neuve à chaque requête. Ces bonnes pratiques sont simples à mettre en œuvre et
 réduisent aussi la charge du serveur et du réseau.
 
 Sur l'afficheur étudié, leur effet sur la consommation reste pourtant imperceptible :
-une requête toutes les 80 secondes pèse au plus 0,1 % du surcoût de l'application. Le
+une requête toutes les 80 secondes pèse environ 0,1 % du surcoût de l'application. Le
 poste dominant est le travail continu de l'affichage, dont la réécriture a réduit le
-surcoût de 60 % (−0,76 W). La première étape d'une démarche de sobriété est donc de
+surcoût de 59 % (−0,62 W), un résultat retrouvé sur deux séries de mesures. La première étape d'une démarche de sobriété est donc de
 mesurer où passe l'énergie : sur un appareil à écran permanent, il faut d'abord
 optimiser l'affichage ; sur un capteur qui ne fait qu'interroger une API, il faut
 d'abord optimiser la requête.
@@ -400,11 +419,13 @@ PRIM_API_KEY=... go run ./etude/reseau -pause 80s    # la connexion survit-elle 
 |---|---|---|
 | 28/10/2026 | Coût de calcul d'une image, Python et Go | [`python_rendu.txt`](resultats/python_rendu.txt) |
 | 28/10/2026 | Banc réseau, première version (4 stratégies) | [`reseau.txt`](resultats/reseau.txt) |
-| 29/10/2026 | Sans application, Go, Python | [`sans_app`](resultats/sans_app.md), [`go`](resultats/go.md), [`python_20f914e`](resultats/python_20f914e.md) (+ CSV) |
 | 30/10/2026 | Banc réseau sans clé (coût de connexion seul) | [`reseau_sans_cle.txt`](resultats/reseau_sans_cle.txt) |
-| 30/10/2026 | Banc réseau complet avec clé, R5, R6 | [`reseau_avec_cle.txt`](resultats/reseau_avec_cle.txt) |
-| 30/10/2026 | Connexion inactive après 10, 30 et 80 s | [`reseau_pause.txt`](resultats/reseau_pause.txt) |
 | 30/10/2026 | Connexion de l'afficheur en service, avant et après correctif | [`ss_service_go.txt`](resultats/ss_service_go.txt) |
+| 03/11/2026 | Sans application, Go, Python (processeur non overclocké) | [`sans_app`](resultats/sans_app.md), [`go`](resultats/go.md), [`python_20f914e`](resultats/python_20f914e.md) (+ CSV) |
+| 03/11/2026 | Banc réseau complet avec clé, R5, R6 | [`reseau_avec_cle.txt`](resultats/reseau_avec_cle.txt) |
+| 03/11/2026 | Connexion inactive après 80 s | [`reseau_pause.txt`](resultats/reseau_pause.txt) |
 
-Dans les fichiers du banc réseau, la stratégie notée « actuel » correspond à la
-version Python (connexion neuve à chaque requête).
+La série de puissance du 29/10/2026 (processeur overclocké, citée au § 4.1) et le banc
+réseau avec clé du 30/10/2026 sont conservés dans l'historique Git (commit `3424d2a`).
+Dans les fichiers `reseau.txt` et `reseau_sans_cle.txt`, la stratégie notée « actuel »
+correspond à la version Python (connexion neuve à chaque requête).
