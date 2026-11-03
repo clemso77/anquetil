@@ -1,9 +1,17 @@
-// reseau mesure le coût (CPU, octets, durée) d'une requête à l'API PRIM selon la stratégie :
-// connexion neuve ou réutilisée, avec ou sans compression gzip, reprise de session TLS, HTTP/2.
-// Il vérifie aussi le support des requêtes conditionnelles (R5) et du filtrage par ligne (R6).
+// Banc d'essai des accès à l'API PRIM.
+//
+// Pour chaque stratégie d'accès (connexion neuve ou réutilisée, gzip, reprise
+// de session TLS, HTTP/2), il envoie 30 requêtes et affiche par requête :
+// le temps CPU consommé, la durée, et les octets réellement reçus et envoyés.
+//
+// Il vérifie aussi si le serveur accepte les requêtes conditionnelles (R5) et
+// le filtrage par ligne (R6). Avec -pause, il vérifie seulement si une
+// connexion inactive reste ouverte (R2).
+//
+// Utilisation :
 //
 //	PRIM_API_KEY=... go run ./etude/reseau
-//	PRIM_API_KEY=... go run ./etude/reseau -pause 80s   # la connexion survit-elle au polling ?
+//	PRIM_API_KEY=... go run ./etude/reseau -pause 80s
 package main
 
 import (
@@ -15,7 +23,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"net/url"
 	"os"
 	"sync/atomic"
@@ -23,185 +30,235 @@ import (
 	"time"
 )
 
-var rx, tx atomic.Int64
+const adresseAPI = "https://prim.iledefrance-mobilites.fr/marketplace/stop-monitoring?MonitoringRef=STIF%3AStopPoint%3AQ%3A7800%3A"
 
-type countConn struct{ net.Conn }
+const requetesParStrategie = 30
 
-func (c countConn) Read(b []byte) (int, error) {
+// Compteurs mis à jour à chaque lecture/écriture sur le réseau et à chaque
+// nouvelle connexion. Ils sont atomiques car HTTP/2 lit dans un autre thread.
+var octetsRecus, octetsEnvoyes, connexionsOuvertes atomic.Int64
+
+// connexionComptee enveloppe une connexion réseau pour compter les octets.
+type connexionComptee struct {
+	net.Conn
+}
+
+func (c connexionComptee) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
-	rx.Add(int64(n))
+	octetsRecus.Add(int64(n))
 	return n, err
 }
-func (c countConn) Write(b []byte) (int, error) {
+
+func (c connexionComptee) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
-	tx.Add(int64(n))
+	octetsEnvoyes.Add(int64(n))
 	return n, err
 }
 
-func cpu() time.Duration {
-	var r syscall.Rusage
-	syscall.Getrusage(syscall.RUSAGE_SELF, &r)
-	return time.Duration(r.Utime.Nano() + r.Stime.Nano())
+// ouvrirConnexion est appelée par le client HTTP pour chaque nouvelle connexion TCP.
+func ouvrirConnexion(ctx context.Context, reseau, adresse string) (net.Conn, error) {
+	connexionsOuvertes.Add(1)
+	conn, err := (&net.Dialer{}).DialContext(ctx, reseau, adresse)
+	if err != nil {
+		return nil, err
+	}
+	return connexionComptee{conn}, nil
 }
 
-const base = "https://prim.iledefrance-mobilites.fr/marketplace/stop-monitoring?MonitoringRef=STIF%3AStopPoint%3AQ%3A7800%3A"
+// Strategie décrit une manière d'interroger l'API.
+type Strategie struct {
+	Nom          string
+	Reutiliser   bool // garder la connexion ouverte entre deux requêtes
+	Gzip         bool // demander une réponse compressée
+	ReprendreTLS bool // reprendre la session TLS précédente sur une nouvelle connexion
+	HTTP2        bool // autoriser HTTP/2
+}
 
-type option struct{ keepAlive, gzip, resume, h2 bool }
-
-func get(cl *http.Client, u string, hdr map[string]string) (*http.Response, []byte, error) {
-	req, _ := http.NewRequest("GET", u, nil)
-	req.Header.Set("apikey", os.Getenv("PRIM_API_KEY"))
-	for k, v := range hdr {
-		req.Header.Set(k, v)
+// nouveauClient crée un client HTTP configuré selon la stratégie.
+func nouveauClient(s Strategie) *http.Client {
+	transport := &http.Transport{
+		DialContext:        ouvrirConnexion,
+		DisableKeepAlives:  !s.Reutiliser,
+		DisableCompression: !s.Gzip,
+		ForceAttemptHTTP2:  s.HTTP2,
+		TLSClientConfig:    &tls.Config{},
 	}
-	resp, err := cl.Do(req)
+	if s.ReprendreTLS {
+		transport.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(8)
+	}
+	if !s.HTTP2 {
+		// Une table vide désactive HTTP/2 : le client reste en HTTP/1.1.
+		transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	}
+	return &http.Client{Transport: transport, Timeout: 15 * time.Second}
+}
+
+// requete envoie un GET à l'API et renvoie la réponse et son corps complet.
+func requete(client *http.Client, adresse string, entetes map[string]string) (*http.Response, []byte, error) {
+	req, err := http.NewRequest("GET", adresse, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
-	return resp, b, err
+	req.Header.Set("apikey", os.Getenv("PRIM_API_KEY"))
+	for nom, valeur := range entetes {
+		req.Header.Set(nom, valeur)
+	}
+	reponse, err := client.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer reponse.Body.Close()
+	corps, err := io.ReadAll(reponse.Body)
+	return reponse, corps, err
 }
 
-func client(o option) *http.Client {
-	tr := &http.Transport{
-		DisableKeepAlives:  !o.keepAlive,
-		DisableCompression: !o.gzip,
-		ForceAttemptHTTP2:  o.h2,
-		DialContext: func(ctx context.Context, nw, addr string) (net.Conn, error) {
-			c, err := (&net.Dialer{}).DialContext(ctx, nw, addr)
-			return countConn{c}, err
-		},
-		TLSClientConfig: &tls.Config{},
-	}
-	if o.resume {
-		tr.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(8)
-	}
-	if !o.h2 {
-		tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{} // HTTP/1.1 seulement
-	}
-	return &http.Client{Transport: tr, Timeout: 15 * time.Second}
+// tempsCPU renvoie le temps CPU consommé par ce programme depuis son lancement.
+func tempsCPU() time.Duration {
+	var usage syscall.Rusage
+	syscall.Getrusage(syscall.RUSAGE_SELF, &usage)
+	return time.Duration(usage.Utime.Nano() + usage.Stime.Nano())
 }
 
-func run(name string, o option, n int) {
-	cl := client(o)
-	rx.Store(0)
-	tx.Store(0)
-	c0, t0 := cpu(), time.Now()
-	proto := ""
+// mesurer envoie n requêtes avec la stratégie donnée et affiche les coûts moyens.
+func mesurer(s Strategie, n int) {
+	client := nouveauClient(s)
+	octetsRecus.Store(0)
+	octetsEnvoyes.Store(0)
+	cpuDebut := tempsCPU()
+	debut := time.Now()
+
+	protocole := ""
 	for i := 0; i < n; i++ {
-		resp, _, err := get(cl, base, nil)
+		reponse, _, err := requete(client, adresseAPI, nil)
 		if err != nil {
-			fmt.Println(err)
+			fmt.Println(s.Nom, ":", err)
 			return
 		}
-		proto = resp.Proto
-		if resp.TLS != nil && resp.TLS.DidResume {
-			proto += " repris"
+		protocole = reponse.Proto
+		if reponse.TLS != nil && reponse.TLS.DidResume {
+			protocole += " repris"
 		}
 	}
-	fmt.Printf("%-34s CPU/req=%6.1f ms  durée/req=%5.0f ms  reçu/req=%6d o  envoyé/req=%5d o  (%s)\n", name,
-		float64(cpu()-c0)/1e6/float64(n), float64(time.Since(t0).Milliseconds())/float64(n), rx.Load()/int64(n), tx.Load()/int64(n), proto)
+
+	cpu := float64(tempsCPU()-cpuDebut) / 1e6 / float64(n)
+	duree := float64(time.Since(debut).Milliseconds()) / float64(n)
+	fmt.Printf("%-34s CPU/req=%6.1f ms  durée/req=%5.0f ms  reçu/req=%6d o  envoyé/req=%5d o  (%s)\n",
+		s.Nom, cpu, duree, octetsRecus.Load()/int64(n), octetsEnvoyes.Load()/int64(n), protocole)
 }
 
-// conditionnel (R5) : le serveur fournit-il ETag / Last-Modified, et répond-il 304 ?
-func conditionnel() {
-	cl := client(option{keepAlive: true, gzip: true})
-	resp, _, err := get(cl, base, nil)
+// testerConditionnel (R5) : le serveur fournit-il ETag / Last-Modified et répond-il 304 ?
+func testerConditionnel() {
+	client := nouveauClient(Strategie{Reutiliser: true, Gzip: true})
+	reponse, _, err := requete(client, adresseAPI, nil)
 	if err != nil {
-		fmt.Println(err)
+		fmt.Println("R5 :", err)
 		return
 	}
-	etag, lm := resp.Header.Get("ETag"), resp.Header.Get("Last-Modified")
-	fmt.Printf("R5 ETag=%q Last-Modified=%q Cache-Control=%q\n", etag, lm, resp.Header.Get("Cache-Control"))
-	for k, v := range map[string]string{"If-None-Match": etag, "If-Modified-Since": lm} {
-		if v == "" {
-			continue
-		}
-		r, b, err := get(cl, base, map[string]string{k: v})
+	etag := reponse.Header.Get("ETag")
+	derniereModif := reponse.Header.Get("Last-Modified")
+	fmt.Printf("R5 ETag=%q Last-Modified=%q Cache-Control=%q\n", etag, derniereModif, reponse.Header.Get("Cache-Control"))
+
+	if etag != "" {
+		r, corps, err := requete(client, adresseAPI, map[string]string{"If-None-Match": etag})
 		if err == nil {
-			fmt.Printf("R5 %s -> %s, corps %d o\n", k, r.Status, len(b))
+			fmt.Printf("R5 If-None-Match -> %s, corps %d o\n", r.Status, len(corps))
+		}
+	}
+	if derniereModif != "" {
+		r, corps, err := requete(client, adresseAPI, map[string]string{"If-Modified-Since": derniereModif})
+		if err == nil {
+			fmt.Printf("R5 If-Modified-Since -> %s, corps %d o\n", r.Status, len(corps))
 		}
 	}
 }
 
-// filtrage (R6) : taille de la réponse avec LineRef pour chaque ligne présente à l'arrêt.
-func filtrage() {
-	cl := client(option{keepAlive: true, gzip: false})
-	_, b, err := get(cl, base, nil)
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-	var r struct {
-		Siri struct {
-			ServiceDelivery struct {
-				StopMonitoringDelivery []struct {
-					MonitoredStopVisit []struct {
-						MonitoredVehicleJourney struct{ LineRef struct{ Value string } }
+// Partie de la réponse SIRI utile pour connaître les lignes présentes à l'arrêt.
+type reponseSIRI struct {
+	Siri struct {
+		ServiceDelivery struct {
+			StopMonitoringDelivery []struct {
+				MonitoredStopVisit []struct {
+					MonitoredVehicleJourney struct {
+						LineRef struct{ Value string }
 					}
 				}
 			}
 		}
 	}
-	json.Unmarshal(b, &r)
-	lignes := map[string]int{}
-	for _, d := range r.Siri.ServiceDelivery.StopMonitoringDelivery {
-		for _, v := range d.MonitoredStopVisit {
-			lignes[v.MonitoredVehicleJourney.LineRef.Value]++
+}
+
+// testerFiltrage (R6) : taille de la réponse filtrée avec LineRef, pour chaque ligne de l'arrêt.
+func testerFiltrage() {
+	client := nouveauClient(Strategie{Reutiliser: true})
+	_, corps, err := requete(client, adresseAPI, nil)
+	if err != nil {
+		fmt.Println("R6 :", err)
+		return
+	}
+
+	var siri reponseSIRI
+	json.Unmarshal(corps, &siri)
+	passagesParLigne := map[string]int{}
+	for _, livraison := range siri.Siri.ServiceDelivery.StopMonitoringDelivery {
+		for _, passage := range livraison.MonitoredStopVisit {
+			passagesParLigne[passage.MonitoredVehicleJourney.LineRef.Value]++
 		}
 	}
-	fmt.Printf("R6 sans filtre : %d o, passages par ligne %v\n", len(b), lignes)
-	for l := range lignes {
-		rf, bf, err := get(cl, base+"&LineRef="+url.QueryEscape(l), nil)
+	fmt.Printf("R6 sans filtre : %d o, passages par ligne %v\n", len(corps), passagesParLigne)
+
+	for ligne := range passagesParLigne {
+		r, corpsFiltre, err := requete(client, adresseAPI+"&LineRef="+url.QueryEscape(ligne), nil)
 		if err == nil {
-			fmt.Printf("R6 LineRef=%s -> %s, %d o\n", l, rf.Status, len(bf))
+			fmt.Printf("R6 LineRef=%s -> %s, %d o\n", ligne, r.Status, len(corpsFiltre))
 		}
 	}
 }
 
-// inactivite (R2) : la connexion survit-elle à une pause de la durée du polling ?
-func inactivite(pause time.Duration) {
-	for _, h2 := range []bool{false, true} {
-		cl := client(option{keepAlive: true, gzip: true, h2: h2})
-		for i := range 2 {
-			if i > 0 {
-				time.Sleep(pause)
-			}
-			reused := false
-			ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
-				GotConn: func(c httptrace.GotConnInfo) { reused = c.Reused },
-			})
-			req, _ := http.NewRequestWithContext(ctx, "GET", base, nil)
-			req.Header.Set("apikey", os.Getenv("PRIM_API_KEY"))
-			resp, err := cl.Do(req)
-			if err != nil {
-				fmt.Println(err)
-				break
-			}
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			if i > 0 {
-				fmt.Printf("R2 %s, pause %v : connexion réutilisée = %v\n", resp.Proto, pause, reused)
-			}
+// testerPause (R2) : après une pause, la requête suivante réutilise-t-elle la connexion ?
+func testerPause(pause time.Duration) {
+	for _, http2 := range []bool{false, true} {
+		client := nouveauClient(Strategie{Reutiliser: true, Gzip: true, HTTP2: http2})
+
+		if _, _, err := requete(client, adresseAPI, nil); err != nil {
+			fmt.Println("R2 :", err)
+			return
 		}
+		avant := connexionsOuvertes.Load()
+		time.Sleep(pause)
+		reponse, _, err := requete(client, adresseAPI, nil)
+		if err != nil {
+			fmt.Println("R2 :", err)
+			return
+		}
+		reutilisee := connexionsOuvertes.Load() == avant // aucune nouvelle connexion ouverte
+		fmt.Printf("R2 %s, pause %v : connexion réutilisée = %v\n", reponse.Proto, pause, reutilisee)
 	}
 }
 
 func main() {
 	pause := flag.Duration("pause", 0, "si > 0 : teste seulement si la connexion survit à cette pause (ex. 80s)")
 	flag.Parse()
+
 	if *pause > 0 {
-		inactivite(*pause)
+		testerPause(*pause)
 		return
 	}
-	run("échauffement", option{keepAlive: true, gzip: true}, 2)
-	run("nouvelle conn + gzip (actuel)", option{gzip: true}, 30)
-	run("nouvelle conn, sans gzip", option{}, 30)
-	run("nouvelle conn + gzip + reprise TLS", option{gzip: true, resume: true}, 30)
-	run("conn réutilisée + gzip", option{keepAlive: true, gzip: true}, 30)
-	run("conn réutilisée, sans gzip", option{keepAlive: true}, 30)
-	run("conn réutilisée + gzip, HTTP/2", option{keepAlive: true, gzip: true, h2: true}, 30)
-	conditionnel()
-	filtrage()
+
+	// Quelques requêtes pour « chauffer » le DNS et le réseau, non comptées.
+	mesurer(Strategie{Nom: "échauffement", Reutiliser: true, Gzip: true}, 2)
+
+	strategies := []Strategie{
+		{Nom: "nouvelle conn + gzip (v. Python)", Gzip: true},
+		{Nom: "nouvelle conn, sans gzip"},
+		{Nom: "nouvelle conn + gzip + reprise TLS", Gzip: true, ReprendreTLS: true},
+		{Nom: "conn réutilisée + gzip", Reutiliser: true, Gzip: true},
+		{Nom: "conn réutilisée, sans gzip", Reutiliser: true},
+		{Nom: "conn réutilisée + gzip, HTTP/2", Reutiliser: true, Gzip: true, HTTP2: true},
+	}
+	for _, s := range strategies {
+		mesurer(s, requetesParStrategie)
+	}
+
+	testerConditionnel()
+	testerFiltrage()
 }

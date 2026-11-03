@@ -6,6 +6,8 @@ dancing bus, on a 240x280 ST7789 SPI screen driven by a Raspberry Pi 5.
 
 - Data refreshes automatically every 80 seconds.
 - Pressing the button refreshes immediately.
+- Holding the button for 2 seconds turns the screen off and stops the API calls;
+  the next press wakes it up.
 - The dot in the header shows the state: blue = loading, green = OK, red = error.
 
 ## Hardware (BCM numbering)
@@ -75,4 +77,12 @@ journalctl -u anquetil -f      # logs
 
 ## Étude énergétique
 
-Voir [`etude/RAPPORT.md`](etude/RAPPORT.md) : mesures de consommation, outils et résultats.
+Le rapport [`etude/RAPPORT.md`](etude/RAPPORT.md) mesure et compare la consommation
+de l'afficheur selon la version de l'application et la stratégie d'accès à l'API.
+
+| Chemin | Rôle |
+|---|---|
+| `etude/mesure/` | échantillonne chaque seconde la puissance (PMIC du Pi 5), le CPU, le trafic Wi-Fi |
+| `etude/mesurer.sh` | enchaîne les scénarios de mesure sur le Pi (`sudo ./etude/mesurer.sh`) |
+| `etude/reseau/` | banc de coût d'une requête API selon la stratégie (`PRIM_API_KEY=... go run ./etude/reseau`) |
+| `etude/resultats/` | mesures brutes (CSV) et synthèses |

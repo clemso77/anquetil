@@ -6,8 +6,7 @@
 #   sudo SUFFIXE=_serie2 ./etude/mesurer.sh  # résultats dans sans_app_serie2.csv, etc. (n'écrase rien)
 #
 # Scénarios : sans_app, go, python_20f914e (ancienne version en service).
-# Suffixe _powersave (ex. go_powersave) : CPU bloqué à sa fréquence minimale (S1).
-# Le service anquetil et le gouverneur CPU sont toujours rétablis à la fin, même en cas d'erreur.
+# Le service anquetil est toujours relancé à la fin, même en cas d'erreur.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "Lancer avec sudo"; exit 1; }
@@ -21,12 +20,8 @@ TMP=$(mktemp -d)
 chown "$UTIL:" "$TMP"   # le build tourne en $UTIL
 SCENARIOS=${*:-sans_app go python_20f914e}
 APP_PID=""
-GOUV=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor)
-
-gouverneur() { for f in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do echo "$1" > "$f"; done; }
 
 fin() {
-    gouverneur "$GOUV"
     [ -n "$APP_PID" ] && kill -INT "$APP_PID" 2>/dev/null && wait "$APP_PID" 2>/dev/null || true
     systemctl start anquetil
     chown -R "$UTIL:" "$RES"
@@ -43,14 +38,13 @@ for sc in $SCENARIOS; do
     echo "=== $sc"
     systemctl stop anquetil
     APP_PID=""
-    if [[ $sc == *_powersave ]]; then gouverneur powersave; else gouverneur "$GOUV"; fi
-    case ${sc%_powersave} in
+    case $sc in
         sans_app) ;;
         go)
             systemctl start anquetil
             APP_PID=$(systemctl show -p MainPID --value anquetil) ;;
         python_*)
-            base=${sc%_powersave}; commit=${base#python_}
+            commit=${sc#python_}
             mkdir -p "$TMP/$sc"
             sudo -u "$UTIL" git -C "$REPO" archive "$commit" | tar -x -C "$TMP/$sc"
             (cd "$TMP/$sc" && exec python3 main.py > "$TMP/$sc.log" 2>&1) &

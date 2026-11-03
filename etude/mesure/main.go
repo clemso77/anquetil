@@ -1,226 +1,327 @@
-// mesure échantillonne chaque seconde la puissance du Raspberry Pi 5 (PMIC),
-// le CPU d'un processus, le CPU total, le trafic Wi-Fi, la fréquence et la température.
+// Programme de mesure de la consommation du Raspberry Pi 5.
 //
-//	go run ./etude/mesure -pid 1234 -duree 120 -csv etude/resultats/go.csv -nom "Go"
-//	go run ./etude/mesure -pmic   # affiche simplement la lecture brute du PMIC
+// Toutes les secondes, il relève :
+//   - la puissance totale et celle du cœur CPU, lues sur les capteurs du PMIC ;
+//   - le CPU utilisé par l'application suivie et par tout le système ;
+//   - le nombre de réveils de l'application (changements de contexte) ;
+//   - le trafic Wi-Fi, la fréquence et la température du processeur.
+//
+// À la fin, il affiche un tableau de synthèse (moyenne, écart-type, min, max).
+//
+// Utilisation :
+//
+//	go run ./etude/mesure -pid 1234 -duree 120 -csv etude/resultats/go.csv -nom go
+//	go run ./etude/mesure -pmic    # affiche seulement la lecture brute du PMIC
 package main
 
 import (
 	"bytes"
 	"flag"
 	"fmt"
-	"log"
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unsafe"
-
-	"golang.org/x/sys/unix"
 )
 
-const userHZ = 100 // ticks/s de /proc/<pid>/stat sous Linux arm64
+// ---------------------------------------------------------------------------
+// Lecture de la puissance (PMIC)
+// ---------------------------------------------------------------------------
 
-// pmicRead lance la commande firmware "pmic_read_adc" (comme vcgencmd) via la mailbox /dev/vcio.
-func pmicRead() (string, error) {
+// lirePMIC envoie la commande firmware "pmic_read_adc" (la même que
+// "vcgencmd pmic_read_adc") par la mailbox /dev/vcio et renvoie la réponse.
+func lirePMIC() (string, error) {
 	f, err := os.OpenFile("/dev/vcio", os.O_RDWR, 0)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	const n = 1024
-	buf := make([]uint32, 6+n/4+1)
-	buf[0] = uint32(len(buf) * 4) // taille totale
-	buf[2] = 0x00030080           // tag "get_generic_command"
-	buf[3] = n
-	copy(unsafe.Slice((*byte)(unsafe.Pointer(&buf[6])), n), "pmic_read_adc")
-	if _, _, e := unix.Syscall(unix.SYS_IOCTL, f.Fd(), 0xC0086400, uintptr(unsafe.Pointer(&buf[0]))); e != 0 {
-		return "", e
+
+	// Message envoyé au firmware, sous forme d'entiers de 32 bits :
+	// [0] taille totale du message en octets
+	// [1] code de requête (0)
+	// [2] tag "get_generic_command"
+	// [3] taille de la zone de texte
+	// [4], [5] codes de réponse remplis par le firmware
+	// [6...] texte de la commande, remplacé par la réponse
+	const tailleTexte = 1024
+	var message [6 + tailleTexte/4 + 1]uint32
+	message[0] = uint32(len(message) * 4)
+	message[2] = 0x00030080
+	message[3] = tailleTexte
+
+	texte := (*[tailleTexte]byte)(unsafe.Pointer(&message[6]))
+	copy(texte[:], "pmic_read_adc")
+
+	const ioctlMailbox = 0xC0086400
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), ioctlMailbox, uintptr(unsafe.Pointer(&message[0])))
+	if errno != 0 {
+		return "", errno
 	}
-	out := unsafe.Slice((*byte)(unsafe.Pointer(&buf[6])), n)
-	return string(out[:bytes.IndexByte(out, 0)]), nil
+
+	fin := bytes.IndexByte(texte[:], 0)
+	if fin < 0 {
+		fin = tailleTexte
+	}
+	return string(texte[:fin]), nil
 }
 
-var railRe = regexp.MustCompile(`(\S+)_([AV]) (?:current|volt)\(\d+\)=([\d.]+)`)
-
-// rails suivis individuellement dans le CSV, en plus du total et du cœur CPU.
-var rails = []string{"3V7_WL_SW", "DDR_VDD2", "0V8_SW", "1V1_SYS", "1V8_SYS", "3V3_SYS"}
-
-// power renvoie la puissance totale (somme V×I de tous les rails), celle du cœur CPU et celle de chaque rail.
-func power() (total, core float64, parRail map[string]float64, err error) {
-	s, err := pmicRead()
+// lirePuissance renvoie la puissance totale (somme tension × courant de tous
+// les rails) et celle du cœur CPU (rail VDD_CORE), en watts.
+//
+// Le PMIC répond avec des lignes de la forme :
+//
+//	VDD_CORE_A current(7)=2.31000000A
+//	VDD_CORE_V volt(15)=0.82000000V
+func lirePuissance() (total, coeur float64, err error) {
+	reponse, err := lirePMIC()
 	if err != nil {
-		return 0, 0, nil, err
+		return 0, 0, err
 	}
-	amps, volts := map[string]float64{}, map[string]float64{}
-	for _, m := range railRe.FindAllStringSubmatch(s, -1) {
-		v, _ := strconv.ParseFloat(m[3], 64)
-		if m[2] == "A" {
-			amps[m[1]] = v
-		} else {
-			volts[m[1]] = v
+
+	courants := map[string]float64{}
+	tensions := map[string]float64{}
+	for _, ligne := range strings.Split(reponse, "\n") {
+		champs := strings.Fields(ligne)
+		if len(champs) != 2 {
+			continue
+		}
+		egal := strings.Index(champs[1], "=")
+		if egal < 0 {
+			continue
+		}
+		valeur, err := strconv.ParseFloat(strings.TrimRight(champs[1][egal+1:], "AV"), 64)
+		if err != nil {
+			continue
+		}
+		nom := champs[0]
+		if strings.HasSuffix(nom, "_A") {
+			courants[strings.TrimSuffix(nom, "_A")] = valeur
+		} else if strings.HasSuffix(nom, "_V") {
+			tensions[strings.TrimSuffix(nom, "_V")] = valeur
 		}
 	}
-	parRail = map[string]float64{}
-	for rail, a := range amps {
-		parRail[rail] = a * volts[rail]
-		total += parRail[rail]
+
+	for rail, courant := range courants {
+		total += courant * tensions[rail]
 	}
-	return total, parRail["VDD_CORE"], parRail, nil
+	coeur = courants["VDD_CORE"] * tensions["VDD_CORE"]
+	return total, coeur, nil
 }
 
-func fields(path string) []string {
-	b, _ := os.ReadFile(path)
-	return strings.Fields(string(b))
-}
+// ---------------------------------------------------------------------------
+// Lecture des compteurs du système (/proc et /sys)
+// ---------------------------------------------------------------------------
 
-func atoi(s string) int64 { n, _ := strconv.ParseInt(s, 10, 64); return n }
-
-// procTicks renvoie le temps CPU (utime+stime) d'un processus, en ticks.
-func procTicks(pid int) int64 {
-	b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	f := strings.Fields(string(b[bytes.LastIndexByte(b, ')')+1:]))
-	if len(f) < 13 {
-		return 0
-	}
-	return atoi(f[11]) + atoi(f[12])
-}
-
-// ctxSwitches additionne les changements de contexte de tous les threads d'un processus.
-func ctxSwitches(pid int) int64 {
-	var n int64
-	tasks, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/status", pid))
-	for _, t := range tasks {
-		b, _ := os.ReadFile(t)
-		for _, line := range strings.Split(string(b), "\n") {
-			if strings.Contains(line, "ctxt_switches:") {
-				n += atoi(strings.Fields(line)[1])
-			}
-		}
-	}
+// versEntier convertit un texte en entier (0 en cas d'erreur).
+func versEntier(s string) int64 {
+	n, _ := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 	return n
 }
 
-// sysTicks renvoie (total, inactif) depuis /proc/stat.
-func sysTicks() (total, idle int64) {
-	f := fields("/proc/stat")[1:8]
-	for _, x := range f {
-		total += atoi(x)
-	}
-	return total, atoi(f[3]) + atoi(f[4])
+// lireFichier renvoie le contenu d'un fichier ("" en cas d'erreur).
+func lireFichier(chemin string) string {
+	contenu, _ := os.ReadFile(chemin)
+	return string(contenu)
 }
 
-// wifiBytes renvoie les octets reçus+envoyés par wlan0.
-func wifiBytes() int64 {
-	b, _ := os.ReadFile("/proc/net/dev")
-	for _, line := range strings.Split(string(b), "\n") {
-		if l := strings.TrimSpace(line); strings.HasPrefix(l, "wlan0:") {
-			f := strings.Fields(strings.TrimPrefix(l, "wlan0:"))
-			return atoi(f[0]) + atoi(f[8])
+// tempsCPUProcessus renvoie le temps CPU (utilisateur + système) consommé par
+// un processus depuis son lancement, en "ticks" (1/100 s).
+func tempsCPUProcessus(pid int) int64 {
+	stat := lireFichier(fmt.Sprintf("/proc/%d/stat", pid))
+	// Le nom du processus est entre parenthèses et peut contenir des espaces :
+	// on ne découpe qu'après la dernière parenthèse.
+	parenthese := strings.LastIndex(stat, ")")
+	if parenthese < 0 {
+		return 0
+	}
+	champs := strings.Fields(stat[parenthese+1:])
+	if len(champs) < 13 {
+		return 0
+	}
+	return versEntier(champs[11]) + versEntier(champs[12]) // utime + stime
+}
+
+// reveilsProcessus renvoie le nombre total de changements de contexte
+// (volontaires et non volontaires) de tous les threads d'un processus.
+func reveilsProcessus(pid int) int64 {
+	var total int64
+	fichiers, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/status", pid))
+	for _, fichier := range fichiers {
+		for _, ligne := range strings.Split(lireFichier(fichier), "\n") {
+			if strings.Contains(ligne, "ctxt_switches:") {
+				total += versEntier(strings.Fields(ligne)[1])
+			}
+		}
+	}
+	return total
+}
+
+// tempsCPUSysteme renvoie le temps CPU total et le temps d'inactivité de la
+// machine (première ligne de /proc/stat), en ticks.
+func tempsCPUSysteme() (total, inactif int64) {
+	premiereLigne := strings.Split(lireFichier("/proc/stat"), "\n")[0]
+	champs := strings.Fields(premiereLigne) // cpu user nice system idle iowait irq softirq ...
+	if len(champs) < 8 {
+		return 0, 0
+	}
+	for _, valeur := range champs[1:8] {
+		total += versEntier(valeur)
+	}
+	inactif = versEntier(champs[4]) + versEntier(champs[5]) // idle + iowait
+	return total, inactif
+}
+
+// octetsWifi renvoie le nombre d'octets reçus + envoyés par l'interface wlan0.
+func octetsWifi() int64 {
+	for _, ligne := range strings.Split(lireFichier("/proc/net/dev"), "\n") {
+		ligne = strings.TrimSpace(ligne)
+		if strings.HasPrefix(ligne, "wlan0:") {
+			champs := strings.Fields(strings.TrimPrefix(ligne, "wlan0:"))
+			return versEntier(champs[0]) + versEntier(champs[8]) // reçus + envoyés
 		}
 	}
 	return 0
 }
 
-func readInt(path string) int64 { return atoi(strings.TrimSpace(string(must(os.ReadFile(path))))) }
+// ---------------------------------------------------------------------------
+// Statistiques
+// ---------------------------------------------------------------------------
 
-func must[T any](v T, err error) T {
-	if err != nil {
-		log.Fatal(err)
+// resumer renvoie la moyenne, l'écart-type, le minimum et le maximum d'une série.
+func resumer(valeurs []float64) (moyenne, ecartType, minimum, maximum float64) {
+	if len(valeurs) == 0 {
+		return 0, 0, 0, 0
 	}
-	return v
+	minimum, maximum = valeurs[0], valeurs[0]
+	somme := 0.0
+	for _, v := range valeurs {
+		somme += v
+		minimum = math.Min(minimum, v)
+		maximum = math.Max(maximum, v)
+	}
+	moyenne = somme / float64(len(valeurs))
+
+	sommeCarres := 0.0
+	for _, v := range valeurs {
+		sommeCarres += (v - moyenne) * (v - moyenne)
+	}
+	ecartType = math.Sqrt(sommeCarres / float64(len(valeurs)))
+	return moyenne, ecartType, minimum, maximum
 }
 
-type stat struct{ sum, sum2, min, max float64 }
+// ---------------------------------------------------------------------------
+// Programme principal
+// ---------------------------------------------------------------------------
 
-func (s *stat) add(x float64) {
-	if s.sum == 0 && s.sum2 == 0 {
-		s.min, s.max = x, x
-	}
-	s.sum += x
-	s.sum2 += x * x
-	s.min, s.max = math.Min(s.min, x), math.Max(s.max, x)
+const ticksParSeconde = 100 // unité des temps CPU de /proc sous Linux
+
+// Indicateurs relevés à chaque seconde, dans l'ordre des colonnes du CSV.
+var indicateurs = []string{
+	"P totale PMIC (W)",
+	"P cœur CPU (W)",
+	"CPU app (% cœur)",
+	"CPU système (% cœur)",
+	"Réveils app (/s)",
+	"Trafic Wi-Fi (o/s)",
+	"Fréquence (MHz)",
+	"Température (°C)",
 }
+
+const enteteCSV = "t,p_total_w,p_core_w,app_cpu_pct,sys_cpu_pct,app_ctx_s,wifi_o_s,freq_mhz,temp_c"
 
 func main() {
 	pid := flag.Int("pid", 0, "processus à suivre (0 = aucun)")
 	duree := flag.Int("duree", 120, "durée de la mesure en secondes")
-	csvPath := flag.String("csv", "", "fichier CSV de sortie (optionnel)")
-	nom := flag.String("nom", "mesure", "nom du scénario, pour le résumé")
-	brut := flag.Bool("pmic", false, "afficher la lecture brute du PMIC et quitter")
+	cheminCSV := flag.String("csv", "", "fichier CSV de sortie (optionnel)")
+	nom := flag.String("nom", "mesure", "nom du scénario, affiché dans la synthèse")
+	afficherPMIC := flag.Bool("pmic", false, "afficher la lecture brute du PMIC et quitter")
 	flag.Parse()
 
-	if *brut {
-		fmt.Println(must(pmicRead()))
+	if *afficherPMIC {
+		reponse, err := lirePMIC()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Lecture du PMIC impossible :", err)
+			os.Exit(1)
+		}
+		fmt.Println(reponse)
 		return
 	}
 
 	var csv *os.File
-	if *csvPath != "" {
-		csv = must(os.Create(*csvPath))
-		defer csv.Close()
-		fmt.Fprint(csv, "t,p_total_w,p_core_w,app_cpu_pct,sys_cpu_pct,app_ctx_s,wifi_o_s,freq_mhz,temp_c")
-		for _, r := range rails {
-			fmt.Fprintf(csv, ",p_%s_w", strings.ToLower(r))
-		}
-		fmt.Fprintln(csv)
-	}
-
-	names := []string{"P totale PMIC (W)", "P cœur CPU (W)", "CPU app (% cœur)", "CPU système (% cœur)",
-		"Réveils app (/s)", "Trafic Wi-Fi (o/s)", "Fréquence (MHz)", "Température (°C)"}
-	for _, r := range rails {
-		names = append(names, "P "+r+" (W)")
-	}
-	stats := make([]stat, len(names))
-
-	cpu0, ctx0, wifi0 := procTicks(*pid), ctxSwitches(*pid), wifiBytes()
-	tot0, idle0 := sysTicks()
-	t0 := time.Now()
-	for range *duree {
-		time.Sleep(time.Second)
-		cpu1, ctx1, wifi1 := procTicks(*pid), ctxSwitches(*pid), wifiBytes()
-		tot1, idle1 := sysTicks()
-		t1 := time.Now()
-		dt := t1.Sub(t0).Seconds()
-		pTot, pCore, parRail, err := power()
+	if *cheminCSV != "" {
+		var err error
+		csv, err = os.Create(*cheminCSV)
 		if err != nil {
-			log.Fatalf("lecture PMIC : %v", err)
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
 		}
-		row := []float64{
-			pTot, pCore,
-			100 * float64(cpu1-cpu0) / userHZ / dt,
-			400 * (1 - float64(idle1-idle0)/float64(tot1-tot0)), // 4 cœurs, en % d'un cœur
-			float64(ctx1-ctx0) / dt,
-			float64(wifi1-wifi0) / dt,
-			float64(readInt("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")) / 1000,
-			float64(readInt("/sys/class/thermal/thermal_zone0/temp")) / 1000,
+		defer csv.Close()
+		fmt.Fprintln(csv, enteteCSV)
+	}
+
+	// series[i] contient toutes les valeurs relevées pour indicateurs[i].
+	series := make([][]float64, len(indicateurs))
+
+	// Valeurs des compteurs à la mesure précédente.
+	cpuApp, reveils, wifi := tempsCPUProcessus(*pid), reveilsProcessus(*pid), octetsWifi()
+	cpuTotal, cpuInactif := tempsCPUSysteme()
+	instant := time.Now()
+
+	for i := 0; i < *duree; i++ {
+		time.Sleep(time.Second)
+
+		nouveauCpuApp, nouveauxReveils, nouveauWifi := tempsCPUProcessus(*pid), reveilsProcessus(*pid), octetsWifi()
+		nouveauCpuTotal, nouveauCpuInactif := tempsCPUSysteme()
+		maintenant := time.Now()
+		secondes := maintenant.Sub(instant).Seconds()
+
+		puissance, puissanceCoeur, err := lirePuissance()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Lecture du PMIC impossible :", err)
+			os.Exit(1)
 		}
-		for _, r := range rails {
-			row = append(row, parRail[r])
+
+		// CPU système : part non inactive des 4 cœurs, exprimée en % d'un cœur (max 400 %).
+		partActive := 1 - float64(nouveauCpuInactif-cpuInactif)/float64(nouveauCpuTotal-cpuTotal)
+
+		mesures := []float64{
+			puissance,
+			puissanceCoeur,
+			100 * float64(nouveauCpuApp-cpuApp) / ticksParSeconde / secondes,
+			400 * partActive,
+			float64(nouveauxReveils-reveils) / secondes,
+			float64(nouveauWifi-wifi) / secondes,
+			float64(versEntier(lireFichier("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"))) / 1000,
+			float64(versEntier(lireFichier("/sys/class/thermal/thermal_zone0/temp"))) / 1000,
 		}
-		for i, x := range row {
-			stats[i].add(x)
+
+		for j, valeur := range mesures {
+			series[j] = append(series[j], valeur)
 		}
 		if csv != nil {
-			fmt.Fprintf(csv, "%d", t1.Unix())
-			for _, x := range row {
-				fmt.Fprintf(csv, ",%.3f", x)
+			fmt.Fprintf(csv, "%d", maintenant.Unix())
+			for _, valeur := range mesures {
+				fmt.Fprintf(csv, ",%.3f", valeur)
 			}
 			fmt.Fprintln(csv)
 		}
-		cpu0, ctx0, wifi0, tot0, idle0, t0 = cpu1, ctx1, wifi1, tot1, idle1, t1
+
+		cpuApp, reveils, wifi = nouveauCpuApp, nouveauxReveils, nouveauWifi
+		cpuTotal, cpuInactif = nouveauCpuTotal, nouveauCpuInactif
+		instant = maintenant
 	}
 
+	// Tableau de synthèse au format Markdown.
 	fmt.Printf("Scénario : %s (%d s, pid %d)\n\n", *nom, *duree, *pid)
 	fmt.Println("| Indicateur | Moyenne | Écart-type | Min | Max |")
 	fmt.Println("|---|---|---|---|---|")
-	n := float64(*duree)
-	for i, s := range stats {
-		mean := s.sum / n
-		sd := math.Sqrt(math.Max(0, s.sum2/n-mean*mean))
-		fmt.Printf("| %s | %.3f | %.3f | %.3f | %.3f |\n", names[i], mean, sd, s.min, s.max)
+	for i, nomIndicateur := range indicateurs {
+		moyenne, ecartType, minimum, maximum := resumer(series[i])
+		fmt.Printf("| %s | %.3f | %.3f | %.3f | %.3f |\n", nomIndicateur, moyenne, ecartType, minimum, maximum)
 	}
 }
