@@ -10,6 +10,7 @@ dancing bus, on a 240x280 ST7789 SPI screen driven by a Raspberry Pi 5.
   the next press wakes it up.
 - The dot in the header shows the state: blue = loading, green = OK, red = error.
 
+![Image du Pi avec l'écran et les bus](./assets/PI.jpeg)
 ## Hardware (BCM numbering)
 
 | Function    | GPIO | Notes                               |
@@ -74,15 +75,3 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now anquetil
 journalctl -u anquetil -f      # logs
 ```
-
-## Étude énergétique
-
-Le rapport [`etude/RAPPORT.md`](etude/RAPPORT.md) mesure et compare la consommation
-de l'afficheur selon la version de l'application et la stratégie d'accès à l'API.
-
-| Chemin | Rôle |
-|---|---|
-| `etude/mesure/` | échantillonne chaque seconde la puissance (PMIC du Pi 5), le CPU, le trafic Wi-Fi |
-| `etude/mesurer.sh` | enchaîne les scénarios de mesure sur le Pi (`sudo ./etude/mesurer.sh`) |
-| `etude/reseau/` | banc de coût d'une requête API selon la stratégie (`PRIM_API_KEY=... go run ./etude/reseau`) |
-| `etude/resultats/` | mesures brutes (CSV) et synthèses |

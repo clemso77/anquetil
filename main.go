@@ -20,8 +20,8 @@ const (
 	spiDevice                       = "/dev/spidev0.0"
 	spiSpeed                        = 40_000_000
 	width, height                   = 240, 280
-	offsetX, offsetY                = 0, 20
-	rotation                        = 0xC0 // MADCTL: 180°
+	offsetX, offsetY                = 0, 20 // Don't know why I have to have Y offset but without the screen is cut at the top
+	rotation                        = 0xC0  // Rotation: 180° (I fixed the screen upside down)
 	backlightFreq, backlightDuty    = 1000, 80
 )
 

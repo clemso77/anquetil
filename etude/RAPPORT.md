@@ -11,71 +11,49 @@ temps réel d'Île-de-France Mobilités*
 
 ### 1.1 Contexte
 
-Les objets connectés interrogent souvent des services distants à intervalle régulier
-pour afficher une information à jour : météo, cours, horaires de transport. Chaque
-interrogation mobilise la radio, la pile réseau et le processeur. Multipliée par des
-milliers de requêtes par jour et par des milliers d'appareils, elle représente un coût
-énergétique que l'on peut chercher à réduire.
-
-Cette étude part d'un cas réel : un afficheur, construit autour d'un Raspberry Pi 5 et
-d'un petit écran, qui montre les deux prochains passages de bus à l'arrêt *Anquetil*.
-Il interroge l'API temps réel d'Île-de-France Mobilités (plateforme PRIM) toutes les
+L'afficheur étudié est un Raspberry Pi 5 équipé d'un petit écran. Il montre les deux
+prochains passages du bus 113 à l'arrêt *Anquetil* (Nogent-sur-Marne) et interroge
+pour cela l'API temps réel d'Île-de-France Mobilités (plateforme PRIM) toutes les
 80 secondes.
 
 ### 1.2 Objectifs
 
-L'étude cherche à répondre à deux questions :
+L'étude répond à deux questions :
 
-1. **Combien consomme réellement l'accès à l'API**, comparé au reste de l'appareil ?
-2. **Quelles stratégies d'accès réduisent ce coût**, et de combien ? Les stratégies
-   évaluées portent sur la fréquence de polling, la mise en cache, le filtrage des
-   données demandées, la réutilisation des connexions et la compression.
-
-### 1.3 Démarche
-
-Un court état de l'art (partie 2) recense les facteurs de consommation liés au réseau
-et les moyens de les mesurer. La partie 3 décrit le système étudié et le prototype
-instrumenté développé pour la mesure. Les résultats sont présentés en partie 4, puis
-comparés en partie 5. On en tire des recommandations (partie 6), avant de discuter les
-limites de l'étude (partie 7) et de conclure.
-
----
+1. **Combien consomme l'accès à l'API**, comparé au reste de l'appareil ?
+2. **Quelles stratégies réduisent ce coût**, et de combien ? On évalue la fréquence de
+   polling, le cache, le filtrage des données, la réutilisation des connexions et la
+   compression.
 
 ## 2. État de l'art
 
 ### 2.1 Facteurs de consommation liés aux accès réseau
 
-**L'état de la radio.** Une interface radio ne s'éteint pas dès la fin d'un échange :
-elle reste un moment dans un état actif coûteux avant de se rendormir. Sur les réseaux
-cellulaires, cette « énergie de queue » peut dépasser le coût du transfert lui-même
-pour de petits échanges. En Wi-Fi, le mode économie d'énergie de la norme 802.11 (PSM)
-endort la radio entre deux balises du point d'accès, et chaque échange la réveille. Il
-vaut donc mieux regrouper les requêtes que les étaler, et en faire moins.
+**L'état de la radio.** Après un échange, la radio reste active un moment avant de se
+rendormir. Sur les réseaux cellulaires, ce temps d'attente peut coûter plus que le
+transfert lui-même. En Wi-Fi, le mode économie d'énergie endort la radio entre deux
+échanges, et chaque requête la réveille. Mieux vaut donc faire moins de requêtes, et
+les regrouper.
 
-**L'établissement de la connexion.** Avant d'envoyer la moindre donnée, le client
-résout le nom du serveur (DNS), ouvre une connexion TCP, puis négocie une session TLS.
-Cette négociation fait intervenir de la cryptographie asymétrique, coûteuse en calcul,
-et le transfert de la chaîne de certificats du serveur, qui pèse plusieurs
-kilo-octets. Réutiliser une connexion déjà ouverte (*keep-alive*, HTTP/2) ou reprendre
-une session TLS précédente évite tout ou partie de ce coût.
+**L'établissement de la connexion.** Avant d'envoyer des données, le client résout le
+nom du serveur (DNS), ouvre une connexion TCP et négocie une session TLS. Cette
+négociation demande des calculs cryptographiques coûteux et l'envoi des certificats du
+serveur (plusieurs kilo-octets). Réutiliser une connexion ouverte (*keep-alive*,
+HTTP/2) ou reprendre une session TLS évite tout ou partie de ce coût.
 
-**Le volume de données.** Chaque octet supplémentaire prolonge l'activité de la radio.
-Cela vaut pour le corps des réponses, que l'on peut compresser (gzip, brotli) ou
-réduire en filtrant côté serveur, mais aussi pour les en-têtes HTTP, souvent négligés.
-HTTP/2 les compresse grâce à HPACK.
+**Le volume de données.** Chaque octet prolonge l'activité de la radio. On peut
+réduire le corps des réponses en le compressant (gzip) ou en filtrant côté serveur.
+Les en-têtes HTTP comptent aussi : HTTP/2 les compresse.
 
 **La fréquence des requêtes.** Le coût total croît avec le nombre de requêtes.
-Interroger un service plus souvent que ses données ne changent n'apporte rien. Un
-polling adapté au besoin réel, ou un cache local, réduit ce nombre.
+Interroger un service plus souvent que ses données ne changent ne sert à rien.
 
-**Les requêtes conditionnelles.** Avec les en-têtes `ETag` / `If-None-Match` ou
-`Last-Modified` / `If-Modified-Since`, le serveur peut répondre `304 Not Modified`
-sans renvoyer le corps lorsque rien n'a changé. Le mécanisme suppose que le serveur le
-prenne en charge.
+**Les requêtes conditionnelles.** Avec les en-têtes `ETag` ou `Last-Modified`, le
+serveur peut répondre `304 Not Modified` sans renvoyer les données si rien n'a changé.
+Encore faut-il qu'il le prenne en charge.
 
-**Les coûts indirects côté client.** Les réveils fréquents du processeur (minuteries,
-threads) et les montées en fréquence qu'ils provoquent empêchent le système d'atteindre
-ses états de veille profonde. Ils peuvent coûter plus cher que le travail utile.
+**Les coûts côté client.** Les réveils fréquents du processeur l'empêchent d'entrer
+en veille profonde, et peuvent coûter plus cher que le travail utile.
 
 ### 2.2 Méthodes et outils de mesure
 
@@ -87,9 +65,8 @@ ses états de veille profonde. Ils peuvent coûter plus cher que le travail util
 | Modèles logiciels | `powertop`, `perf`, Eprof | attribution par processus | estimation indirecte, à calibrer |
 | Mesure réseau | `tcpdump`, `/proc/net/dev`, `ss`, `curl -w` | octets et durées exacts | ne donne pas d'énergie |
 
-Faute de wattmètre USB ou de capteur externe, cette étude s'appuie sur les capteurs
-internes du Raspberry Pi 5, complétés par des indicateurs logiciels (CPU, trafic
-réseau, réveils).
+Sans wattmètre ni capteur externe, l'étude utilise les capteurs internes du
+Raspberry Pi 5, complétés par des indicateurs logiciels (CPU, trafic réseau, réveils).
 
 ---
 
@@ -107,72 +84,59 @@ réseau, réveils).
 
 ### 3.2 L'application et ses deux versions
 
-L'application affiche les deux prochains passages à l'arrêt avec un bus animé, à
-12 images par seconde. Elle interroge l'API toutes les 80 secondes et à chaque appui
-sur un bouton ; un appui long éteint l'écran et suspend les requêtes.
+L'application affiche les deux prochains passages avec un bus animé (12 images par
+seconde). Elle interroge l'API toutes les 80 secondes et à chaque appui sur un bouton ;
+un appui long éteint l'écran et suspend les requêtes.
 
-Deux versions au comportement identique ont été comparées. La première, écrite en
-Python, était en service jusqu'au 28/10/2026. La seconde est une réécriture en Go.
-Elles diffèrent à la fois par le coût de l'affichage et par leur manière d'accéder à
-l'API :
+Deux versions au comportement identique ont été comparées : la version Python, en
+service jusqu'au 28/10/2026, et sa réécriture en Go. Elles diffèrent par l'affichage
+et par l'accès à l'API :
 
 | Version | Affichage | Accès à l'API |
 |---|---|---|
 | Python (commit `20f914e`) | conversion d'image écrite en Python pur | `requests.get` sans session : **une nouvelle connexion TLS à chaque requête** |
 | Go (actuelle) | conversion compilée | un seul client HTTP : **connexion conservée, HTTP/2, gzip** |
 
-Cette différence permet de mesurer, sur le matériel réel, l'effet de deux stratégies
-d'accès opposées.
+On peut ainsi comparer deux stratégies d'accès opposées sur le matériel réel.
 
 ### 3.3 L'API interrogée
 
 L'application appelle le service `stop-monitoring` de PRIM, qui renvoie les prochains
-passages à un arrêt au format SIRI (JSON). Les caractéristiques observées ci-dessous
-déterminent les stratégies applicables :
+passages à un arrêt au format SIRI (JSON). Les caractéristiques relevées par le banc
+d'essai (§ 3.4, fichier `reseau_avec_cle.txt`) déterminent les stratégies
+applicables :
 
-| Propriété | Valeur observée |
+| Propriété | Valeur relevée |
 |---|---|
-| Transport | HTTPS via Cloudflare, TLS 1.3, HTTP/2 proposé |
-| Corps de réponse | 2 392 o en JSON, 695 o compressé en gzip |
-| En-têtes de réponse | ~2,8 ko : plus lourds que les données elles-mêmes |
-| Cache | données mises en cache ~10 s côté serveur ; cache client interdit (`Cache-Control: no-store`) |
+| Transport | HTTPS, HTTP/1.1 ou HTTP/2 au choix du client |
+| Corps de réponse | 2 392 o en JSON non compressé |
+| En-têtes et enveloppe TLS | ~3,2 ko par réponse en HTTP/1.1 (5 631 o reçus pour un corps de 2 392 o) : plus lourds que les données elles-mêmes |
+| Cache | cache client interdit (`Cache-Control: no-store`) |
 | Validation | ni `ETag` ni `Last-Modified` |
-| Quotas | 100 requêtes/s, 1 000 000 par jour |
 
 ### 3.4 Prototype
 
-Le Raspberry Pi 5 intègre un circuit de gestion de l'alimentation (PMIC) qui mesure la
-tension et le courant de chacun de ses rails : cœur du processeur, mémoire, 3,3 V,
-Wi-Fi, etc. La puissance retenue dans l'étude est la somme des produits tension ×
-courant de tous les rails. Elle ne comprend ni les pertes du convertisseur 5 V ni les
-périphériques USB : elle sert à **comparer** des scénarios entre eux, pas à donner la
+Le Raspberry Pi 5 intègre un circuit de gestion de l'alimentation (PMIC) qui mesure
+tension et courant sur chacun de ses rails (processeur, mémoire, Wi-Fi…). La puissance
+retenue est la somme de ces rails. Elle ne compte ni les pertes du convertisseur 5 V
+ni les périphériques USB : elle sert à **comparer** des scénarios, pas à donner la
 consommation à la prise.
 
-Trois outils ont été développés pour l'étude :
+Trois outils ont été développés :
 
-- **`etude/mesure`** relève chaque seconde la puissance (totale et du cœur CPU), le CPU
-  de l'application et du système, les réveils de l'application, le trafic Wi-Fi, la
-  fréquence et la température du processeur. Il produit un fichier CSV et un tableau
-  de synthèse.
-- **`etude/mesurer.sh`** enchaîne automatiquement les scénarios sur le matériel :
-  Raspberry Pi sans application, version Go, version Python.
-- **`etude/reseau`** est un banc d'essai de l'API. Pour chaque stratégie d'accès, il
-  mesure le temps CPU, les octets réellement échangés (comptés sur la connexion) et la
-  durée d'une requête. Il vérifie aussi la prise en charge des requêtes
-  conditionnelles et du filtrage, et si une connexion inactive reste ouverte.
+- **`etude/mesure`** relève chaque seconde la puissance, le CPU, les réveils de
+  l'application, le trafic Wi-Fi, la fréquence et la température du processeur.
+- **`etude/mesurer.sh`** enchaîne les scénarios : sans application, version Go,
+  version Python.
+- **`etude/reseau`** compare les stratégies d'accès à l'API : temps CPU, octets
+  échangés et durée par requête. Il teste aussi les requêtes conditionnelles, le
+  filtrage et la tenue d'une connexion inactive.
 
 ### 3.5 Protocole
 
-Chaque scénario commence par 20 secondes de stabilisation, suivies de 120 mesures à
-une seconde d'intervalle. Le Raspberry Pi n'est pas utilisé pendant la mesure : une
-mesure préliminaire faite avec une session interactive ouverte surestimait la
-puissance de 0,35 W et a été écartée. Les moyennes sont données avec leur intervalle
-de confiance à 95 %. Le banc réseau envoie 30 requêtes par stratégie.
-
-Les résultats présentés proviennent de la série du 03/11/2026, processeur à sa
-fréquence d'origine. Une première série, réalisée le 29/10/2026 avec le processeur
-overclocké à 2,9 GHz, sert de point de comparaison pour juger de la reproductibilité
-(§ 4.1).
+Chaque scénario comprend 20 secondes de stabilisation puis 120 mesures, une par
+seconde, sans utilisation interactive du Raspberry Pi. Les moyennes sont données avec
+leur intervalle de confiance à 95 %. Le banc réseau envoie 30 requêtes par stratégie.
 
 ---
 
@@ -180,43 +144,34 @@ overclocké à 2,9 GHz, sert de point de comparaison pour juger de la reproducti
 
 ### 4.1 Consommation globale de l'afficheur
 
-Le tableau suivant compare le Raspberry Pi sans application aux deux versions de
-l'afficheur (mesures du 03/11/2026).
-
 | Scénario | Puissance moyenne (W) | dont cœur CPU (W) | CPU de l'application (% d'un cœur) | Réveils de l'application (/s) |
 |---|---|---|---|---|
 | Raspberry Pi sans application | **2,24** ± 0,04 | 0,71 | — | — |
 | Version Go | **2,66** ± 0,06 | 0,93 | 9,5 | ~4 000 |
 | Version Python | **3,28** ± 0,15 | 1,57 | 43,0 | ~2 500 |
 
-Le surcoût de l'application est la différence avec le Raspberry Pi sans application :
+Le surcoût de l'application est l'écart avec le Raspberry Pi sans application :
 
 | Version | Surcoût (W) | Par jour | Par an |
 |---|---|---|---|
 | Python | 1,04 | 25 Wh | 9,1 kWh |
 | Go | **0,42** | 10 Wh | 3,7 kWh |
 
-La réécriture en Go réduit le surcoût de l'application de 59 % (−0,62 W). Le CPU
-mesuré pour la version Python (43 % d'un cœur) est proche de son historique en service
-(38,4 % en moyenne sur 38 jours), ce qui confirme que le scénario est représentatif.
+La version Go réduit le surcoût de 59 % (−0,62 W). La série du 29/10/2026 donne des
+surcoûts proches (0,50 W pour Go, 1,26 W pour Python). Le CPU mesuré pour Python
+(43 %) est proche de sa moyenne en service (38,4 % sur 38 jours) : le scénario est
+représentatif.
 
-**Reproductibilité.** La série du 29/10/2026, processeur overclocké à 2,9 GHz, donnait
-2,36 W sans application, 2,86 W avec Go et 3,62 W avec Python, soit des surcoûts de
-0,50 W et 1,26 W. Les valeurs absolues baissent de 0,1 à 0,35 W sans overclocking
-(le noyau a aussi été mis à jour entre les deux séries),
-mais la hiérarchie et le gain relatif de la version Go (60 % puis 59 %) sont
-identiques d'une série à l'autre.
+Ce gain vient de l'affichage, pas du réseau. En Python, une image coûte 29 ms de
+calcul, dont 22 ms pour convertir les pixels au format de l'écran ; en Go, le rendu
+coûte 3,5 ms. À 12 images par seconde, ce travail occupe le processeur en continu.
 
-Ce gain ne vient pas du réseau mais de l'affichage. Une image coûte 29 ms de calcul en
-Python, dont 22 ms pour convertir les pixels au format de l'écran, contre 4 à 5 ms en
-Go. À 12 images par seconde, c'est ce travail continu qui occupe le processeur. On
-note enfin que le Raspberry Pi sans application consomme déjà 2,24 W, soit 84 % de la
-consommation totale avec la version Go.
+Enfin, le Raspberry Pi consomme déjà 2,24 W sans application, soit 84 % du total
+avec la version Go.
 
 ### 4.2 Coût d'une requête selon la stratégie d'accès
 
-Le banc d'essai a mesuré six manières d'interroger l'API, avec de vraies réponses
-(03/11/2026) :
+Le banc d'essai a comparé six manières d'interroger l'API (03/11/2026) :
 
 | Stratégie | CPU par requête | Octets reçus | Octets envoyés | Total échangé |
 |---|---|---|---|---|
@@ -227,41 +182,31 @@ Le banc d'essai a mesuré six manières d'interroger l'API, avec de vraies répo
 | Connexion réutilisée, sans gzip, HTTP/1.1 | 0,7 ms | 5 631 | 275 | 5 906 o |
 | Connexion réutilisée + gzip, HTTP/2 (*version Go*) | 0,7 ms | 2 166 | 104 | **2 270 o** |
 
-L'établissement de la connexion domine le coût d'une requête isolée : la négociation
-TLS représente environ 90 % du temps CPU et plus de la moitié des octets échangés.
-Trois mécanismes permettent de l'éviter ou de l'alléger :
+L'ouverture de la connexion domine : la négociation TLS représente environ 90 % du CPU
+et plus de la moitié des octets.
 
-- **réutiliser la connexion** divise le CPU par plus de 10 (9,1 → 0,7 ms) ;
-- à défaut, **reprendre la session TLS** évite l'échange de clés et l'envoi des
-  certificats, soit 66 % de CPU en moins même quand la connexion a été fermée ;
-- **HTTP/2** compresse les en-têtes de réponse (~2,8 ko), qui sont le poste le plus
-  lourd : 45 % d'octets reçus en moins par rapport à HTTP/1.1.
+- **Réutiliser la connexion** divise le CPU par plus de 10 (9,1 → 0,7 ms).
+- **Reprendre la session TLS** réduit le CPU de 66 % quand la connexion a été fermée.
+- **HTTP/2** compresse les en-têtes, le poste le plus lourd : 45 % d'octets reçus en
+  moins qu'en HTTP/1.1.
+- **gzip** économise environ 1,7 ko par réponse, pour un coût de calcul non mesurable.
 
-La compression gzip économise environ 1,7 ko par réponse pour un surcoût de calcul
-inférieur à la résolution de la mesure (0,1 ms au plus). Les durées de requête (48 à
-92 ms) dépendent surtout de l'état du réseau et ne permettent pas de départager les
-stratégies.
+Au total, la version Go divise par 13 le CPU et par 4 les octets de chaque requête par
+rapport à la version Python. Les durées de requête (48 à 92 ms) dépendent surtout du
+réseau et ne départagent pas les stratégies.
 
-Au total, la stratégie de la version Go divise par 13 le CPU et par 4 les octets
-échangés à chaque requête, par rapport à celle de la version Python. Ces valeurs sont
-très proches de celles du banc du 30/10/2026 (écarts ≤ 0,3 ms et ≤ 35 o par requête),
-ce qui confirme leur stabilité.
-
-Restait à vérifier que la connexion est bien conservée en conditions réelles. Le banc
-montre que le serveur garde ouverte une connexion inactive pendant au moins
-80 secondes. Sur l'afficheur en service, la commande `ss` montre une seule et même
-connexion pendant plusieurs rafraîchissements : la première requête échange 6 868 o
-(négociation TLS comprise), les suivantes 1 253 à 2 873 o seulement. L'étude a
-toutefois révélé un défaut : en cas de réponse en erreur, le corps n'était pas lu et la
-connexion était fermée, ce qui imposait une nouvelle négociation complète. Il a été
-corrigé dans `api.go`.
+**En conditions réelles**, le serveur garde une connexion inactive ouverte au moins
+80 secondes. Sur l'afficheur, `ss` montre une seule connexion sur plusieurs
+rafraîchissements : la première requête échange 6 868 o (avec la négociation TLS),
+les suivantes 1 253 à 2 873 o. L'étude a révélé un défaut : après une réponse en
+erreur, la connexion était fermée et devait être renégociée. Il a été corrigé dans
+`api.go`.
 
 ### 4.3 Évaluation des stratégies
 
-**Fréquence de polling (R1).** Pour traduire le temps CPU en énergie, on utilise le
+**Fréquence de polling (R1).** Pour passer du temps CPU à l'énergie, on prend le
 rapport mesuré sur la version Go : 0,42 W pour 9,5 % d'un cœur, soit environ 4,5 mJ
-par milliseconde de CPU. C'est une borne haute, car ce rapport inclut le travail de
-l'affichage.
+par milliseconde de CPU (borne haute, car l'affichage y est inclus).
 
 | Intervalle | Requêtes par jour | Connexion neuve à chaque requête | Connexion conservée (HTTP/2) |
 |---|---|---|---|
@@ -272,41 +217,27 @@ l'affichage.
 
 Le surcoût quotidien de la version Go est d'environ 36 600 J (10 Wh). Même avec une
 connexion neuve toutes les 30 secondes, les requêtes n'en représentent que 0,3 % ; au
-rythme actuel avec une connexion conservée, 0,01 %. La fréquence de polling influe donc sur
-le volume de données et la charge du serveur, mais pas sur la consommation de
-l'afficheur.
+rythme actuel, 0,01 %. La fréquence de polling change le volume de données et la
+charge du serveur, pas la consommation de l'afficheur.
 
-**Réutilisation des connexions (R2).** C'est le levier le plus efficace à l'échelle
-de la requête (§ 4.2). Il est en place dans la version Go et fiabilisé par le
-correctif d'`api.go`.
+**Réutilisation des connexions (R2) et compression (R3).** Ce sont les leviers les
+plus efficaces par requête (§ 4.2). Ils sont en place dans la version Go.
 
-**Compression (R3).** gzip, activé par défaut dans le client HTTP de Go, économise
-1,7 ko par réponse. Brotli n'a pas été testé : la bibliothèque standard de Go ne le
-prend pas en charge, et il resterait au mieux quelques centaines d'octets à gagner sur
-une réponse de 695 o.
+**Cache local (R4).** Le serveur interdit le cache client. Un cache applicatif
+reviendrait à espacer les requêtes quand le prochain bus est loin : son gain est donc
+borné par celui de R1. Non implémenté.
 
-**Cache local (R4).** Le serveur interdit le cache côté client et rafraîchit ses
-données toutes les 10 secondes environ. Côté application, un cache reviendrait à
-espacer les requêtes quand le prochain bus est encore loin, c'est-à-dire à un polling
-adaptatif. Son gain est donc borné par celui de R1, et cette stratégie n'a pas été
-implémentée.
+**Requêtes conditionnelles (R5).** Le serveur ne fournit ni `ETag` ni
+`Last-Modified`. Abandonné.
 
-**Requêtes conditionnelles (R5).** Le serveur ne fournit ni `ETag` ni `Last-Modified` :
-aucune réponse `304` n'est possible. Stratégie abandonnée.
+**Filtrage des données (R6).** L'API accepte le filtre `LineRef`, mais une seule ligne
+dessert l'arrêt : la réponse filtrée est identique (2 392 o).
 
-**Filtrage des données (R6).** Le paramètre `LineRef` est accepté par l'API, mais une
-seule ligne dessert l'arrêt : la réponse filtrée a exactement la même taille
-(2 392 o). Le filtrage ne serait utile qu'à un arrêt desservi par plusieurs lignes.
-
-**Regroupement des requêtes (R7).** L'échantillonnage à une seconde ne permet pas
-d'isoler le réveil de la radio provoqué par une requête. On peut toutefois compter les
-secondes pendant lesquelles du trafic Wi-Fi est observé : 13 sur 120 sans application,
-16 sur 120 avec la version Go, qui envoie 1,5 requête en moyenne sur cette durée. En
-volume, l'application génère environ 16 o/s (1 253 o toutes les 80 s), ce que
-retrouve l'écart entre les deux séries (46 contre 32 o/s). Les requêtes ajoutent
-donc environ une période d'activité radio toutes les 80 s à un trafic de fond qui en
-compte déjà une toutes les 9 s environ. Les regrouper ne modifierait pas sensiblement
-l'activité de la radio.
+**Regroupement des requêtes (R7).** Regrouper les requêtes n'a d'intérêt que si
+chacune réveille la radio Wi-Fi. Or la radio est déjà active une seconde sur neuf
+environ sans l'application (13 s sur 120), à cause du trafic de fond du système.
+L'application n'ajoute qu'un réveil toutes les 80 s (16 s actives sur 120 avec
+elle). Les regrouper ne changerait donc presque rien.
 
 ---
 
@@ -323,16 +254,15 @@ l'activité de la radio.
 | R6 – Filtrage par ligne | réponse identique | — | sans objet ici |
 | R7 – Regroupement des requêtes | trafic de l'application faible devant le trafic de fond | négligeable (estimé) | non retenu |
 
-Deux ordres de grandeur séparent les leviers. Les optimisations réseau réduisent
-fortement le coût **unitaire** d'une requête, mais une requête toutes les 80 secondes
-représente si peu de travail que leur effet disparaît dans la consommation globale.
-Celle-ci est dominée par ce qui tourne **en continu**, ici l'animation de l'écran. La
-réécriture de l'affichage ramène la consommation totale de 3,28 W à 2,66 W (−19 %).
+Les optimisations réseau réduisent fortement le coût **d'une** requête, mais une
+requête toutes les 80 secondes pèse si peu que leur effet disparaît dans la
+consommation globale. Ce qui compte, c'est ce qui tourne **en continu** : ici,
+l'animation de l'écran. Sa réécriture fait passer la consommation totale de 3,28 W à
+2,66 W (−19 %).
 
-Cette hiérarchie dépend du type d'appareil. Pour un appareil sans affichage permanent,
-comme un capteur sur batterie qui ne se réveille que pour interroger l'API, le coût de
-la requête et les réveils de la radio deviendraient l'essentiel de la consommation.
-Les stratégies R1, R2 et R7 seraient alors les premiers leviers.
+Ce constat vaut pour un appareil à écran permanent. Pour un appareil sans écran, comme
+un capteur sur batterie qui ne se réveille que pour interroger l'API, le réseau
+pèserait davantage ; ce cas n'a pas été mesuré.
 
 ---
 
@@ -340,71 +270,66 @@ Les stratégies R1, R2 et R7 seraient alors les premiers leviers.
 
 ### 6.1 Bonnes pratiques pour des accès API sobres
 
-1. **Mesurer avant d'optimiser**, en isolant la part du réseau : sur un appareil qui
-   fait autre chose, elle est souvent marginale.
-2. **Réutiliser un seul client HTTP** pour garder la connexion ouverte, et **lire
-   entièrement chaque réponse**, y compris en erreur, pour que la connexion puisse
-   resservir.
+1. **Mesurer avant d'optimiser** : sur un appareil qui fait autre chose, la part du
+   réseau est souvent marginale.
+2. **Utiliser un seul client HTTP** pour garder la connexion ouverte, et **lire
+   entièrement chaque réponse**, même en erreur, pour pouvoir la réutiliser.
 3. **Activer la reprise de session TLS** pour les cas où la connexion est fermée (en
    Go : `tls.Config{ClientSessionCache: tls.NewLRUClientSessionCache(n)}`).
-4. **Préférer HTTP/2** lorsque le serveur le propose : les en-têtes, souvent plus
-   lourds que les données, y sont compressés.
+4. **Préférer HTTP/2**, qui compresse les en-têtes.
 5. **Demander des réponses compressées** (`Accept-Encoding: gzip`).
-6. **Adapter la fréquence de polling** à la fraîcheur réelle des données et au besoin
-   (prochain passage lointain, écran éteint).
-7. **Exploiter les mécanismes du serveur lorsqu'ils existent** (`ETag`, filtres de
-   requête), après avoir vérifié qu'ils sont pris en charge.
+6. **Adapter la fréquence de polling** au besoin réel (bus lointain, écran éteint).
+7. **Utiliser `ETag` et les filtres** du serveur lorsqu'ils sont pris en charge.
 
 ### 6.2 Pour l'afficheur étudié
 
-1. **Réduire le coût de l'affichage**, qui domine le surcoût de l'application : moins
-   d'images par seconde, rétroéclairage plus faible, extinction automatique la nuit ou
-   quand aucun bus n'approche. L'extinction manuelle par appui long existe déjà.
-2. **Conserver la configuration actuelle d'accès à l'API** : connexion HTTP/2
-   conservée et gzip. Un polling à 80 secondes reste raisonnable au regard de la
-   fraîcheur des données.
+1. **Garder l'accès à l'API tel quel** : c'est la moins coûteuse des six stratégies
+   mesurées (§ 4.2). Allonger le polling ne changerait rien de mesurable.
+2. **Concentrer les efforts sur l'affichage**, qui fait l'essentiel du surcoût. Les
+   pistes (fréquence d'images, rétroéclairage, extinction automatique) restent à
+   mesurer.
 
 ---
 
 ## 7. Limites et perspectives
 
-**Mesure de puissance.** Les capteurs internes du Raspberry Pi 5 ne voient ni les
-pertes du convertisseur 5 V ni les périphériques USB. Un wattmètre USB permettrait de
-confirmer les écarts à la prise.
+**Mesure de puissance.** Les capteurs internes ne voient ni les pertes du
+convertisseur 5 V ni les périphériques USB. Un wattmètre USB permettrait de confirmer
+les écarts à la prise.
 
-**Résolution temporelle.** Une mesure par seconde est trop lente pour isoler le pic
-d'énergie d'une requête, qui dure moins de 150 ms. Le coût énergétique du réseau a
-donc été estimé à partir du temps CPU, et l'effet des réveils de la radio n'a pas été
-mesuré directement. Un capteur de courant rapide (INA226) permettrait de le faire.
+**Résolution temporelle.** Une mesure par seconde ne permet pas d'isoler une requête,
+qui dure moins de 150 ms. Le coût du réseau a donc été estimé à partir du temps CPU,
+et les réveils de la radio n'ont pas été mesurés directement. Un capteur rapide
+(INA226) le permettrait.
 
-**Pistes non explorées.** Liaison Ethernet plutôt que Wi-Fi, désactivation de
-l'interface graphique, luminosité de l'écran, extinction automatique, et cas d'un
-appareil sans écran, pour lequel le réseau pèserait davantage.
+**Pistes non explorées.** Ethernet plutôt que Wi-Fi, désactivation de l'interface
+graphique, luminosité de l'écran, extinction automatique, appareil sans écran.
 
 ---
 
 ## 8. Conclusion
 
-L'étude montre que la stratégie d'accès à une API a un effet important à l'échelle de
-la requête. Conserver la connexion, utiliser HTTP/2 et compresser les réponses divise
-par plus de 10 le temps de calcul et par 4 le volume échangé, par rapport à une connexion
-neuve à chaque requête. Ces bonnes pratiques sont simples à mettre en œuvre et
-réduisent aussi la charge du serveur et du réseau.
+Bien choisir sa stratégie d'accès à une API change beaucoup le coût d'une requête :
+conserver la connexion, utiliser HTTP/2 et compresser divise par plus de 10 le temps
+de calcul et par 4 le volume échangé. Ces pratiques sont simples et allègent aussi le
+serveur et le réseau.
 
-Sur l'afficheur étudié, leur effet sur la consommation reste pourtant imperceptible :
-une requête toutes les 80 secondes pèse environ 0,1 % du surcoût de l'application. Le
-poste dominant est le travail continu de l'affichage, dont la réécriture a réduit le
-surcoût de 59 % (−0,62 W), un résultat retrouvé sur deux séries de mesures. La première étape d'une démarche de sobriété est donc de
-mesurer où passe l'énergie : sur un appareil à écran permanent, il faut d'abord
-optimiser l'affichage ; sur un capteur qui ne fait qu'interroger une API, il faut
-d'abord optimiser la requête.
+Sur l'afficheur étudié, leur effet sur la consommation est pourtant imperceptible :
+les requêtes représentent environ 0,1 % du surcoût avec une connexion neuve à chaque
+fois, et 0,01 % avec une connexion conservée. L'essentiel vient de l'affichage, dont
+la réécriture a réduit le surcoût de 59 % (−0,62 W), un résultat confirmé par deux
+séries de mesures.
+
+Avant d'optimiser, il faut donc mesurer où passe l'énergie. Sur un appareil à écran
+permanent, c'est l'affichage qu'il faut traiter en priorité. Sur un appareil qui ne
+fait qu'interroger une API, la requête deviendrait le poste principal, mais ce cas
+reste à mesurer.
 
 ---
 
 ## Annexes
 
 ### A. Reproduire les mesures
-
 ```bash
 go run ./etude/mesure -pmic                          # lecture brute du PMIC
 sudo ./etude/mesurer.sh                              # sans application, Go, Python (~8 min)
@@ -421,11 +346,6 @@ PRIM_API_KEY=... go run ./etude/reseau -pause 80s    # la connexion survit-elle 
 | 28/10/2026 | Banc réseau, première version (4 stratégies) | [`reseau.txt`](resultats/reseau.txt) |
 | 30/10/2026 | Banc réseau sans clé (coût de connexion seul) | [`reseau_sans_cle.txt`](resultats/reseau_sans_cle.txt) |
 | 30/10/2026 | Connexion de l'afficheur en service, avant et après correctif | [`ss_service_go.txt`](resultats/ss_service_go.txt) |
-| 03/11/2026 | Sans application, Go, Python (processeur non overclocké) | [`sans_app`](resultats/sans_app.md), [`go`](resultats/go.md), [`python_20f914e`](resultats/python_20f914e.md) (+ CSV) |
+| 03/11/2026 | Sans application, Go, Python| [`sans_app`](resultats/sans_app.md), [`go`](resultats/go.md), [`python_20f914e`](resultats/python_20f914e.md) (+ CSV) |
 | 03/11/2026 | Banc réseau complet avec clé, R5, R6 | [`reseau_avec_cle.txt`](resultats/reseau_avec_cle.txt) |
 | 03/11/2026 | Connexion inactive après 80 s | [`reseau_pause.txt`](resultats/reseau_pause.txt) |
-
-La série de puissance du 29/10/2026 (processeur overclocké, citée au § 4.1) et le banc
-réseau avec clé du 30/10/2026 sont conservés dans l'historique Git (commit `3424d2a`).
-Dans les fichiers `reseau.txt` et `reseau_sans_cle.txt`, la stratégie notée « actuel »
-correspond à la version Python (connexion neuve à chaque requête).

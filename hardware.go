@@ -167,14 +167,14 @@ func (hw *Hardware) Sleep() {
 		hw.command(cmdDISPOFF)
 		time.Sleep(10 * time.Millisecond)
 		hw.command(cmdSLPIN)
-		time.Sleep(120 * time.Millisecond) // datasheet: 120ms after SLPIN
+		time.Sleep(120 * time.Millisecond)
 	}
 }
 
 // Wake brings the screen out of sleep mode and turns the backlight back on.
 func (hw *Hardware) Wake() {
 	hw.command(cmdSLPOUT)
-	time.Sleep(120 * time.Millisecond) // datasheet: 120ms after SLPOUT
+	time.Sleep(120 * time.Millisecond)
 	hw.command(cmdDISPON)
 	time.Sleep(10 * time.Millisecond)
 	C.lgTxPwm(hw.chip, pinBL, backlightFreq, backlightDuty, 0, 0)

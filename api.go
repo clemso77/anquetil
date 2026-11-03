@@ -22,7 +22,6 @@ type Departure struct {
 	Status      string // "onTime", "delayed", "noReport", ...
 }
 
-// value is how SIRI wraps most strings: {"value": "..."}.
 type value struct {
 	Value string `json:"value"`
 }

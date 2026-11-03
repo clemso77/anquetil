@@ -10,3 +10,6 @@
 
 # Local service file (contains the API key)
 anquetil.service
+
+# Python leftovers
+__pycache__/
